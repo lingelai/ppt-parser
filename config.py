@@ -19,13 +19,13 @@ class Config:
 
     # Image analysis
     ocr_image_side: int = 1288                # longest side olmOCR expects
-    ocr_tiles: bool = True                    # extra zoomed 2x2 pass for small labels
+    ocr_tiles: bool = True                    # zoomed pass, only for large or unread drawings
     vision_image_side: int = 1600
     max_images_per_call: int = 4
     min_image_area: float = 0.008             # fraction of slide; smaller = icon
     decorative_repeat: int = 3                # same small image on >= N slides = logo
     max_new_tokens_ocr: int = 2048
-    max_new_tokens_vision: int = 1200
+    max_new_tokens_vision: int = 600
     render_slides: bool = True
     render_dpi: int = 150
 
