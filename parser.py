@@ -16,6 +16,7 @@ import video_analyzer as va
 from audio_analyzer import Transcriber
 from chunker import Block, build_records
 from config import Config
+from dedupe import Seen, dedupe_description, dedupe_ocr
 from image_analyzer import VisionEngine
 from utils import log, new_lines_only, safe_name, sha256_file, validate, write_outputs
 
@@ -150,8 +151,18 @@ class PPTParser:
     def _context(self, d, s):
         parts = [s.title, *s.texts, *s.charts, *s.relations]
         parts += [" | ".join(r) for t in s.tables for r in t]
-        parts += [t for m in s.media for t in d.ocr.get(m.name, ())]
+        # only pictures analysed on this slide: a logo read elsewhere must not leak into this one
+        parts += [t for m in d.plan[s.number][0] for t in d.ocr.get(m.name, ())]
         return "\n".join(p for p in parts if p)
+
+    def _deck_context(self, d, s):
+        topic = next((x.title for x in d.slides if x.title), "")
+        near = list(dict.fromkeys(" ".join([x.title, *x.texts])[:80] for x in d.slides
+                                  if 0 < s.number - x.number <= 3 and (x.title or x.texts)))
+        if not (topic or near):
+            return ""
+        return (f"Use this only to identify the subject, not as facts about this slide. Presentation: {topic}. "
+                f"Earlier slides: {'; '.join(near)}.")
 
     def _run_vision(self, d, engine, say):
         n = max(2, self.cfg.max_images_per_call)
@@ -174,7 +185,8 @@ class PPTParser:
                     names = [m.name for m, _ in batch]
                     say(f"Explaining {d.name} slide {s.number}")
                     try:
-                        text = engine.explain(pics, names, self._context(d, s), bool(render and k == 0))
+                        text = engine.explain(pics, names, self._context(d, s), bool(render and k == 0),
+                                              self._deck_context(d, s))
                         if text:
                             d.explain[s.number].append((names, text))
                     except Exception as e:
@@ -232,41 +244,48 @@ class PPTParser:
 
     # ---------------- assembly ----------------
     def _blocks(self, d, s):
-        blocks, native = [], "\n".join([s.title, *s.texts])
+        blocks = []
         add = lambda kind, text, media=(), repeat="": text.strip() and blocks.append(
             Block(s.number, kind, text.strip(), tuple(media), repeat))
         images, repeats, vector = d.plan[s.number]
-        explanations = d.explain.get(s.number, [])
-        title_line = [f"Title: {s.title}"] if s.title else []
-        add("text", "\n".join(title_line + s.texts))
+        seen = Seen(s.title, *s.texts)
+        add("text", "\n".join(s.texts))
         for rows in s.tables:
             lines = [" | ".join(r) for r in rows]
             add("table", "Table:\n" + "\n".join(lines), repeat="Table:\n" + lines[0] if lines else "")
+            seen.add("\n".join(lines))
         for c in s.charts:
             add("chart", c)
+            seen.add(c)
         if s.relations:
             add("image", "Connections drawn on the slide:\n" + "\n".join(s.relations))
-        slide_images = [m.name for m in images]
-        for names, text in explanations:
-            body = re.sub(r"(?im)^\**TITLE\**\s*:.*\n?", "", text).strip()
-            label = f"Visual explanation ({', '.join(names)}):" if names else "Visual explanation of slide graphics:"
-            add("image", f"{label}\n{body}", names, label)
-        explained = {n for names, _ in explanations for n in names}
-        known = native
+        # exact text first (OCR), then only what the description adds to it
+        described = []
         for m in images:
             main, extra = d.ocr.get(m.name, ("", ""))
-            main = new_lines_only(main, known) if len(main) < 400 else main
-            known += "\n" + main
-            text = main + (("\nLabels seen when zoomed in:\n" + extra) if extra else "")
-            if text.strip():
-                add("image", f"Text read from {m.name}:\n{text.strip()}", [m.name], f"Text read from {m.name}:")
-            elif m.name not in explained:
-                add("image", f"Image {m.name}" + (f": {m.alt}" if m.alt else " (no description available)"), [m.name])
+            text = dedupe_ocr("\n".join(x for x in (main, extra) if x), seen)
+            if text:
+                add("image", f"Text in image:\n{text}", [m.name], "Text in image:")
+                described.append(m.name)
+        for names, text in d.explain.get(s.number, []):
+            body = re.sub(r"(?im)^\W*TITLE\W*:.*\n?", "", text)
+            body = dedupe_description(body, seen)
+            if body:
+                add("image", f"Description:\n{body}", names, "Description:")
+                described += names
+            elif names:      # nothing new to say: keep the media link on an earlier block
+                for b in blocks[-1:]:
+                    b.media = tuple(dict.fromkeys([*b.media, *names]))
+                described += names
         for m in images:
-            if m.alt and m.name in explained | set(d.ocr) and len(m.alt.split()) > 2:
-                add("image", f"Alt text of {m.name}: {m.alt}", [m.name])
+            if m.alt and len(m.alt.split()) > 2 and not seen.covers(m.alt) and not re.search(r"\.(png|jpe?g)$", m.alt, re.I):
+                add("image", f"Alt text: {m.alt}", [m.name])
+                described.append(m.name)
+        for m in images:
+            if m.name not in described:
+                add("image", "Picture without readable text or description.", [m.name])
         for m, where in repeats:
-            add("image", f"Shows the same image as slide {where} ({m.name}).", [m.name])
+            add("image", f"Same picture as on slide {where}.", [m.name])
         for m in s.media:
             if m.kind == "video":
                 info, speech = d.video.get(m.name), d.speech.get(m.name, "")
@@ -278,7 +297,7 @@ class PPTParser:
                 for span, text, screen in (info or {}).get("segments", []):
                     body = "\n".join(x for x in (text, f"On-screen text: {screen}" if screen else "") if x)
                     if body:
-                        add("video", f"[{span}] {m.name}:\n{body}", [m.name], f"[{span}] {m.name}:")
+                        add("video", f"[{span}] {body}", [m.name], f"[{span}]")
                 if speech:
                     add("audio", f"Speech in {m.name}:\n{speech}", [m.name], f"Speech in {m.name}:")
             elif m.kind == "audio":
@@ -291,6 +310,22 @@ class PPTParser:
             add("image", "Graphical slide without extractable text.")
         return blocks
 
+    def _assemble(self, group):
+        """Return (topic, blocks). The title is written once: in the header, or on the slide if it differs."""
+        topic, blocks, texts = group[0]["title"], [], set()
+        for item in group:
+            own = [b for b in item["blocks"] if not (b.kind == "text" and b.text in texts)]
+            texts |= {b.text for b in own if b.kind == "text"}
+            title = item["title"]
+            in_header = (self.cfg.context_header and len(title) <= 150
+                         and slide_grouper.normalize(title)[0] == slide_grouper.normalize(topic)[0])
+            if title and not in_header:
+                own.insert(0, Block(item["number"], "text", f"Title: {title}"))
+            if not own and title:       # title-only slide: the header carries it
+                own = [Block(item["number"], "text", title if not self.cfg.context_header else " ")]
+            blocks += own
+        return topic, blocks
+
     def _finish(self, d, engine):
         per_slide = []
         for s in d.slides:
@@ -302,14 +337,11 @@ class PPTParser:
                         break
             blocks = self._blocks(d, s)
             body = "\n".join(b.text for b in blocks if b.kind in ("text", "table", "chart", "image"))
-            if s.title:   # the shared title must not count as content similarity
-                body = body.replace(f"Title: {s.title}", "")
             per_slide.append({"number": s.number, "title": s.title, "text": body, "blocks": blocks})
         groups = slide_grouper.group(per_slide, self.cfg)
-        d.records = build_records(
-            [(g[0]["title"], [b for x in g for b in x["blocks"]]) for g in groups], d.name, d.hash, self.cfg)
+        d.records = build_records([self._assemble(g) for g in groups], d.name, d.hash, self.cfg)
         kinds = {m.name: m.kind for s in d.slides for m in s.media}
-        empty = [x["number"] for x in per_slide if not x["blocks"]]
+        empty = [x["number"] for x in per_slide if not x["blocks"] and not x["title"]]
         warnings = engine.warnings + d.warnings
         if empty:
             warnings.append(f"slides with no extractable content: {empty}")
