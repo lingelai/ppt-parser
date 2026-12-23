@@ -1,0 +1,12 @@
+# torch is preinstalled on Colab. Elsewhere install it from pytorch.org first.
+python-pptx>=1.0.2
+lxml
+Pillow
+streamlit>=1.40
+transformers>=4.57
+accelerate
+bitsandbytes>=0.46
+opencv-python-headless
+numpy
+pytesseract
+# System packages (apt): libreoffice-impress poppler-utils ffmpeg tesseract-ocr
