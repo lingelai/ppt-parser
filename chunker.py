@@ -102,7 +102,8 @@ def build_records(groups, source_file, file_hash, cfg):
                 if "-" in rng and b.slide != current:
                     parts.append(f"[Slide {b.slide}]")
                     current = b.slide
-                parts.append(b.text)
+                if b.text.strip():
+                    parts.append(b.text)
             ctype = classify(chunk)
             media = list(dict.fromkeys(m for b in chunk for m in b.media))
             index = seen.get(rng, 0)
