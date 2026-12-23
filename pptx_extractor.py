@@ -1,4 +1,5 @@
 """Native PowerPoint extraction with python-pptx + Open XML inspection. No AI here."""
+import re
 from dataclasses import dataclass, field
 
 from lxml import etree
@@ -225,6 +226,30 @@ class _Walker:
             self.names[nv.get("id")] = label or shape.name
 
 
+def _join_stacked(items):
+    """Three or more one-word text boxes in a row (Glass / Thickness / Analyzer) are one label."""
+    out, run = [], []
+
+    def flush():
+        if len(run) >= 3:
+            out.append((run[0][0], run[0][1], " ".join(i[2] for i in run), max(i[3] for i in run)))
+        else:
+            out.extend(run)
+        run.clear()
+
+    for item in items:
+        for i, line in enumerate(item[2].split("\n")):
+            piece = (item[0], item[1], line, item[3])
+            if re.fullmatch(r"[^\W\d_]+", line.strip()):
+                run.append(piece)
+            else:
+                flush()
+                out.append(piece) if i == 0 or not out or out[-1][:2] != piece[:2] else out.__setitem__(
+                    -1, (piece[0], piece[1], out[-1][2] + "\n" + line, piece[3]))
+    flush()
+    return out
+
+
 def extract(path):
     """Return a list of Slide objects for one .pptx file."""
     prs = Presentation(str(path))
@@ -236,6 +261,7 @@ def extract(path):
             w = _Walker(s, sl, width, height)
             w.walk(sl.shapes)
             items = sorted(w.items, key=lambda i: (round(i[0] / (height * 0.04)), i[1]))
+            items = _join_stacked(items)
             if not s.title:  # promote a short, large or top-most text box to title
                 cands = [i for i in items if i[0] < height * 0.3 and len(i[2]) <= 90
                          and "\n" not in i[2] and not i[2].lstrip().startswith("-")]
